@@ -2,7 +2,7 @@
 // Storage: D1 binding `DB`. Optional shared station PIN via env APP_PIN.
 //
 // Routes:
-//   GET    /api/auth            -> { pinRequired, authed }
+//   GET    /api/auth            -> { pinRequired, authed, pinLength }
 //   POST   /api/login           { pin } -> sets session cookie
 //   GET    /api/state           -> settings, fuels, open shift + its sales,
 //                                  today's sales, closed-shift history
@@ -141,7 +141,13 @@ export async function onRequest(context) {
 
   try {
     if (path === "auth" && method === "GET") {
-      return json({ pinRequired: Boolean(env.APP_PIN), authed: await isAuthed(request, env) });
+      // pinLength lets the client auto-submit once the PIN is complete
+      // (length only — the PIN itself never leaves the server).
+      return json({
+        pinRequired: Boolean(env.APP_PIN),
+        authed: await isAuthed(request, env),
+        pinLength: env.APP_PIN ? String(env.APP_PIN).length : 0,
+      });
     }
     if (path === "login" && method === "POST") {
       if (!env.APP_PIN) return json({ ok: true });

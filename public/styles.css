@@ -17,8 +17,19 @@
 
 * { box-sizing: border-box; }
 
+/* Author display rules (.pin-screen/.view are flex) must never override
+   the hidden attribute — that left the PIN screen covering the till
+   after unlock, forcing a scroll to reach the app. */
+[hidden] { display: none !important; }
+
+html { -webkit-text-size-adjust: 100%; }
+/* clip (not hidden) so position:sticky keeps working */
+html, body { overflow-x: hidden; overflow-x: clip; max-width: 100%; }
+
 body {
   margin: 0;
+  min-height: 100vh;
+  min-height: 100dvh;
   background: var(--bg);
   color: var(--text);
   font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -29,6 +40,8 @@ body {
 button { font: inherit; cursor: pointer; }
 input, select {
   font: inherit;
+  font-size: 16px; /* >=16px stops iOS Safari zooming on focus */
+  min-width: 0;
   background: var(--surface-2);
   color: var(--text);
   border: 1px solid var(--border);
@@ -207,19 +220,133 @@ main { max-width: 1100px; margin: 0 auto; padding: 0 20px 24px; width: 100%; }
 .balance-diff.good { color: var(--good); }
 .balance-diff.bad { color: var(--bad); }
 
-/* PIN */
+/* PIN — fixed to the *dynamic* viewport so the phone keyboard (which
+   shrinks dvh) can never push the input/Unlock button off-screen.
+   Card is top-anchored on short screens instead of vertically centred. */
+body.pin-open { overflow: hidden; }
 .pin-screen {
-  min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
+  position: fixed; inset: 0; z-index: 50;
+  height: 100vh; height: 100dvh;
+  overflow-y: auto;
+  display: flex; align-items: center; justify-content: center;
+  padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+  background: var(--bg);
 }
 .pin-card {
   background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius); padding: 32px; width: 100%; max-width: 380px;
+  border-radius: var(--radius); padding: 28px 24px; width: 100%; max-width: 380px;
 }
 .pin-card h1 { margin: 0 0 4px; font-size: 28px; }
-.pin-card .slogan { color: var(--muted); margin: 0 0 24px; }
-.pin-card input { width: 100%; margin-bottom: 14px; font-size: 20px; text-align: center; }
+.pin-card .slogan { color: var(--muted); margin: 0 0 20px; }
+.pin-card input {
+  width: 100%; margin-bottom: 12px; font-size: 24px; text-align: center;
+  min-height: 60px; letter-spacing: 0.35em;
+}
+.pin-card .error-text { margin: 0 0 12px; font-size: 16px; }
+@media (max-height: 620px) {
+  /* Keyboard open / small phone: anchor to top, compact the card. */
+  .pin-screen { align-items: flex-start; }
+  .pin-card { padding: 20px; }
+  .pin-card h1 { font-size: 24px; }
+  .pin-card .slogan { margin-bottom: 14px; }
+}
 
 .footer {
   max-width: 1100px; margin: 0 auto; padding: 0 20px 28px;
   display: flex; gap: 10px; flex-wrap: wrap; color: var(--muted); font-size: 14px;
+}
+
+/* ============ Tablet (portrait + landscape) ============
+   Till and ticket stay side by side down to 701px instead of collapsing
+   into one stretched column at 820px. */
+@media (max-width: 820px) and (min-width: 701px) {
+  .till-grid { grid-template-columns: 1.1fr 0.9fr; }
+}
+@media (min-width: 701px) and (max-width: 1024px) {
+  main, .tabs, .footer { max-width: 1024px; }
+  .fuel-tile { min-height: 92px; }
+  .keypad button { min-height: 68px; }
+  .ticket-due { font-size: clamp(38px, 5.5vw, 48px); }
+}
+
+/* ============ Phone ============ */
+@media (max-width: 700px) {
+  .till-grid { display: flex; flex-direction: column; }
+  /* Ticket becomes a sticky checkout bar: amount due, payment and
+     Add sale stay reachable while using the keypad. */
+  .ticket {
+    position: sticky;
+    bottom: calc(8px + env(safe-area-inset-bottom));
+    z-index: 5;
+    box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.45);
+    padding: 14px;
+  }
+  .ticket {
+    display: grid; grid-template-columns: 1fr auto; align-items: center;
+    column-gap: 12px;
+  }
+  .ticket-row { grid-column: 1 / -1; margin-bottom: 4px; font-size: 15px; }
+  .ticket-due { font-size: 34px; margin: 0 0 10px; text-align: end; overflow-wrap: anywhere; }
+  .ticket-due-label { margin-bottom: 10px; }
+  .ticket .segmented { grid-column: 1 / -1; margin-bottom: 10px; }
+  .ticket .segmented button { min-height: 50px; padding: 10px 4px; }
+  .ticket .btn-huge { grid-column: 1 / -1; min-height: 62px; padding: 14px 12px; font-size: 19px; }
+  .ticket .message { grid-column: 1 / -1; }
+  /* Totals live in Owner/End Shift on phone; keep the sticky bar slim
+     so it does not bury the keypad. */
+  .totals-strip { display: none; }
+}
+
+@media (max-width: 640px) {
+  .topbar {
+    padding: 12px 14px; gap: 10px; flex-wrap: nowrap;
+  }
+  .brand { min-width: 0; }
+  .brand-name { font-size: 19px; white-space: nowrap; }
+  .brand-sub { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lang-switch { flex-shrink: 0; }
+  .lang-switch button { padding: 8px 10px; min-height: 44px; font-size: 14px; }
+
+  .tabs {
+    padding: 8px 10px 0; gap: 2px;
+    position: sticky; top: 0; z-index: 6; background: var(--bg);
+  }
+  .tab { padding: 12px 2px; min-height: 52px; font-size: 15px; overflow-wrap: anywhere; }
+
+  main { padding: 0 12px 20px; }
+  .view { gap: 12px; padding-top: 12px; }
+  .panel { padding: 14px; }
+
+  .fuel-tiles { gap: 8px; margin-bottom: 12px; }
+  .fuel-tile { padding: 14px 12px; min-height: 74px; }
+  .fuel-tile .fuel-name { font-size: 18px; overflow-wrap: anywhere; }
+  .segmented { margin-bottom: 12px; }
+  .segmented button { min-height: 52px; padding: 12px 4px; font-size: 15px; overflow-wrap: anywhere; }
+  .presets { gap: 8px; margin-bottom: 12px; }
+  .presets button { min-height: 52px; font-size: 16px; }
+  .entry-display { font-size: 34px; padding: 10px 14px; margin-bottom: 12px; overflow-wrap: anywhere; }
+  .keypad { gap: 8px; }
+  .keypad button { min-height: 60px; font-size: 23px; padding: 12px 4px; }
+
+  .row { flex-wrap: wrap; gap: 8px; }
+  .row > div { min-width: 0; }
+  .row .row-main, .row .row-sub { overflow-wrap: anywhere; }
+
+  .field-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .field-row input, .field-row select { width: 100%; text-align: start; }
+  .denom-row { flex-direction: row; align-items: center; justify-content: space-between; }
+  .denom-row input { width: 120px; text-align: end; }
+  .meter-row { grid-template-columns: 1fr 1fr; }
+  .meter-row .row-main { grid-column: 1 / -1; }
+  .meter-row.muted span:first-child { display: none; }
+  .fuel-setting-row { grid-template-columns: 1fr 118px; }
+
+  .custom-range { flex-direction: column; gap: 10px; }
+  .custom-range label { justify-content: space-between; }
+  .custom-range input { flex: 1; }
+
+  .balance-line { flex-wrap: wrap; gap: 6px; font-size: 17px; }
+  .balance-diff { font-size: 27px; }
+  .button-row .btn-danger, .button-row .btn-secondary { flex: 1; }
+  .footer { padding: 0 14px calc(20px + env(safe-area-inset-bottom)); }
 }

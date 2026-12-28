@@ -2,22 +2,25 @@
 <html lang="en" dir="ltr">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>The Ahmed-ulator</title>
   <meta name="description" content="Fuel, cash and shifts — counted in minutes." />
   <!-- Relative paths only: the app must work at a domain root AND under a
        subpath such as robillionair.com/ahmed-ulator/ (see README). -->
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=2" />
 </head>
 <body>
   <div id="pin-screen" class="pin-screen" hidden>
     <div class="pin-card">
       <h1>The Ahmed-ulator</h1>
       <p class="slogan" data-i18n="slogan"></p>
-      <label class="field-label" for="pin-input" data-i18n="enterPin"></label>
-      <input id="pin-input" type="password" inputmode="numeric" autocomplete="current-password" />
-      <button id="pin-submit" class="btn-primary btn-large" data-i18n="unlock"></button>
-      <p id="pin-error" class="error-text" hidden></p>
+      <form id="pin-form" novalidate>
+        <label class="field-label" for="pin-input" data-i18n="enterPin"></label>
+        <input id="pin-input" type="password" inputmode="numeric" pattern="[0-9]*"
+               autocomplete="one-time-code" enterkeyhint="go" />
+        <p id="pin-error" class="error-text" role="alert" hidden></p>
+        <button id="pin-submit" type="submit" class="btn-primary btn-large" data-i18n="unlock"></button>
+      </form>
     </div>
   </div>
 
@@ -207,6 +210,6 @@
     </footer>
   </div>
 
-  <script type="module" src="./js/app.js"></script>
+  <script type="module" src="./js/app.js?v=2"></script>
 </body>
 </html>

@@ -407,6 +407,7 @@ function wireEvents() {
       });
       if (tab.dataset.view === "endshift") renderEndShift();
       if (tab.dataset.view === "owner") renderOwner();
+      window.scrollTo(0, 0);
     });
   });
 
@@ -518,21 +519,47 @@ async function init() {
   const auth = await api("auth").catch(() => ({ pinRequired: false, authed: true }));
   if (auth.pinRequired && !auth.authed) {
     $("#pin-screen").hidden = false;
+    document.body.classList.add("pin-open");
+    window.scrollTo(0, 0);
+    const pinInput = $("#pin-input");
+    const pinSubmit = $("#pin-submit");
+    let submitting = false;
     const submit = async () => {
+      if (submitting || !pinInput.value) return;
+      submitting = true;
+      pinSubmit.disabled = true;
+      $("#pin-error").hidden = true;
       try {
-        await api("login", { method: "POST", body: JSON.stringify({ pin: $("#pin-input").value }) });
+        await api("login", { method: "POST", body: JSON.stringify({ pin: pinInput.value }) });
+        pinInput.blur(); // dismiss the phone keyboard before showing the till
         $("#pin-screen").hidden = true;
+        document.body.classList.remove("pin-open");
         $("#app").hidden = false;
+        window.scrollTo(0, 0);
         await refresh();
+        window.scrollTo(0, 0);
       } catch {
         const err = $("#pin-error");
         err.textContent = tr("wrongPin");
         err.hidden = false;
+        pinInput.value = "";
+        pinInput.focus();
+      } finally {
+        submitting = false;
+        pinSubmit.disabled = false;
       }
     };
-    $("#pin-submit").addEventListener("click", submit);
-    $("#pin-input").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") submit();
+    $("#pin-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      submit();
+    });
+    const pinLength = auth.pinLength > 0 ? auth.pinLength : 4;
+    pinInput.addEventListener("input", () => {
+      // Digits only; unlock as soon as the PIN is complete, so there is no
+      // hunting for the Unlock button above the phone keyboard.
+      pinInput.value = pinInput.value.replace(/\D/g, "");
+      $("#pin-error").hidden = true;
+      if (pinInput.value.length === pinLength) submit();
     });
     return;
   }
