@@ -1,0 +1,207 @@
+# The Ahmed-ulator
+
+**Ahmed you glad it's not Excel?**
+Fuel, cash and shifts — counted in minutes.
+
+A deliberately simple cashier till for a petrol station: record each fuel sale
+in a few taps during the day, then count the cash at the end of the shift and
+see immediately whether the drawer balances — instead of counting everything by
+hand in the evening and typing it into a spreadsheet.
+
+Works in any modern browser on phone, tablet or laptop. The owner can open the
+same address from anywhere to check today's numbers and past shifts.
+
+## Features (v1, kept minimal on purpose)
+
+- **New sale till** — tap a fuel (Regular / Normal / Premium / Diesel), enter
+  litres with 10/20/30/50 presets or the keypad, or switch to **Amount** and
+  enter dinars (litres are calculated). Cash / Card / Credit, one big
+  **Add sale** button, undo for mistakes, totals update immediately.
+- **End shift** — review the shift, count cash by dinar denomination
+  (50,000 / 25,000 / 10,000 / 5,000 / 1,000 / 500 / 250), enter expenses paid
+  from the drawer, optional pump-meter check, green/red balance with a reason
+  picker, close the shift.
+- **Owner view** — today's totals and closed-shift history.
+- **Excel export** — real `.xlsx` download (Shifts + individual Sales sheets)
+  for Today / This week / This month / a custom date range.
+- **Languages** — English (default), Kurdish, Arabic, with proper RTL layout.
+  The choice is remembered per device. Numerals stay Western (0–9).
+- **Settings** — station name/location, fuel names and IQD price per litre,
+  start fresh (wipe demo data), reload demo data.
+- **Optional station PIN** — set `APP_PIN` (see below) and the till asks for
+  it once per device.
+
+The app ships with clearly labelled **demo data** ("Demo Station") so it can be
+tried immediately. Use **Settings → Start fresh** before real use.
+
+## Architecture
+
+No build step and no dependencies — Cloudflare Pages serves the files as-is:
+
+```
+public/                 static frontend (HTML/CSS/JS, relative paths)
+  index.html
+  styles.css
+  js/app.js             UI
+  js/logic.js           money/fuel math (shared with tests)
+  js/xlsx.js            dependency-free .xlsx writer
+  js/i18n.js            English / Kurdish / Arabic strings
+functions/api/[[path]].js   Pages Function: the whole JSON API under /api/
+migrations/0001_init.sql    D1 schema
+tests/                  Node tests for the math and the .xlsx writer
+wrangler.toml           Pages + D1 binding config
+```
+
+Data lives in a **Cloudflare D1** database (binding name `DB`): `settings`,
+`fuels`, `shifts`, `sales`. Sales store a snapshot of the fuel name and price,
+so renaming a fuel or changing its price never rewrites history.
+
+## Cloudflare setup (owner steps)
+
+You need: a Cloudflare account with the `robillionair.com` zone, and this repo
+on GitHub. In order:
+
+### 1. Create the D1 database
+
+```bash
+npx wrangler login
+npx wrangler d1 create ahmed-ulator
+```
+
+Copy the `database_id` it prints into `wrangler.toml`, replacing
+`REPLACE_WITH_YOUR_D1_DATABASE_ID`, and commit that change. (The ID is not a
+secret; it is fine in this public repo.)
+
+### 2. Create the tables
+
+```bash
+npx wrangler d1 migrations apply ahmed-ulator --remote
+```
+
+(No terminal handy? In the Cloudflare dashboard open **Storage & Databases →
+D1 → ahmed-ulator → Console** and paste the contents of
+`migrations/0001_init.sql`.)
+
+### 3. Create the Pages project from this repo
+
+Cloudflare dashboard → **Workers & Pages → Create → Pages → Connect to Git** →
+select `robillionair/ahmed-ulator`, then:
+
+- Production branch: `main`
+- Framework preset: **None**
+- Build command: *(leave empty)*
+- Build output directory: `public`
+- Root directory: *(leave empty / `/`)*
+
+Deploy. You get a `https://ahmed-ulator.pages.dev` address (name may vary).
+
+### 4. Bind the database and set the PIN
+
+In the Pages project → **Settings → Bindings → Add → D1 database**:
+
+- Variable name: `DB`
+- D1 database: `ahmed-ulator`
+
+Then **Settings → Variables and Secrets → Add → Secret**:
+
+- Name: `APP_PIN`, value: a PIN the station staff will type once per device.
+
+> If `APP_PIN` is not set, **anyone who knows the URL can see and change the
+> station's numbers.** Set it before real use. Never commit the PIN to this
+> repo.
+
+Redeploy after adding the binding/secret (**Deployments → ⋯ → Retry
+deployment**, or push any commit).
+
+### 5. Put it on robillionair.com — pick one route
+
+The frontend uses only relative asset and API paths, so it works both at a
+domain root and under a subpath. Two options:
+
+#### Option A (recommended, simplest): `ahmed-ulator.robillionair.com`
+
+A Pages custom domain must be a whole hostname — Pages cannot serve a project
+under a path of an existing site — so a subdomain is the zero-maintenance
+route:
+
+1. Pages project → **Custom domains → Set up a custom domain**.
+2. Enter `ahmed-ulator.robillionair.com`.
+3. If the `robillionair.com` zone is in the same Cloudflare account, the DNS
+   record is created for you; confirm and wait for the certificate (usually
+   minutes).
+
+Done. Staff bookmark `https://ahmed-ulator.robillionair.com`.
+
+#### Option B: `robillionair.com/ahmed-ulator` (subpath)
+
+This needs a small **Worker route** in front that forwards `/ahmed-ulator/*`
+to the Pages project with the prefix stripped:
+
+1. Finish steps 1–4 above so the app works on its `*.pages.dev` address.
+2. Dashboard → **Workers & Pages → Create → Worker**, name it e.g.
+   `ahmed-ulator-proxy`, and deploy this code (replace the pages.dev host
+   with your real one):
+
+   ```js
+   const ORIGIN = "https://ahmed-ulator.pages.dev";
+
+   export default {
+     async fetch(request) {
+       const url = new URL(request.url);
+       if (url.pathname === "/ahmed-ulator") {
+         return Response.redirect(url.origin + "/ahmed-ulator/", 308);
+       }
+       const path = url.pathname.replace(/^\/ahmed-ulator/, "") || "/";
+       const target = ORIGIN + path + url.search;
+       const init = {
+         method: request.method,
+         headers: request.headers,
+         body: ["GET", "HEAD"].includes(request.method) ? undefined : request.body,
+         redirect: "manual",
+       };
+       return fetch(target, init);
+     },
+   };
+   ```
+
+3. In that Worker → **Settings → Domains & Routes → Add route**:
+   `robillionair.com/ahmed-ulator*` on the `robillionair.com` zone.
+4. Open `https://robillionair.com/ahmed-ulator/` — the trailing slash matters
+   for relative paths; the redirect above handles the no-slash case.
+
+Notes for Option B: the PIN session cookie is set for path `/`, so it works
+under the subpath; the proxy is one more moving part to own, which is why
+Option A is recommended unless the subpath URL itself matters.
+
+### 6. First real use
+
+Open the app, enter the PIN, then **Settings**: set the real station name and
+location, correct the fuel names and prices, and tap **Start fresh** to wipe
+the demo sales.
+
+## Local development
+
+```bash
+npm test                                   # math + .xlsx tests (Node 20+)
+npx wrangler d1 migrations apply ahmed-ulator --local
+npx wrangler pages dev public              # http://localhost:8788
+```
+
+For a local PIN, create `.dev.vars` (git-ignored) containing `APP_PIN=` followed by your chosen PIN.
+
+## Known limitations / still to confirm with the station
+
+- **Fuel names and prices are placeholders** (Regular 600, Normal 750,
+  Premium 900, Diesel 650 IQD/L). They must be replaced with the station's
+  real grades and prices — the plan is to trim v1 against the station's
+  existing Excel sheet once it is available.
+- **Kurdish and Arabic translations are provisional** and need checking by a
+  native speaker (ideally station staff) before relying on them.
+- Whether customers usually order by **litres or by money amount** is
+  unconfirmed; the till supports both, with litres as the default.
+- One shared PIN for the whole station (no per-person accounts or audit
+  trail), no offline mode, no tank/delivery tracking — all deliberate v1
+  scope decisions, to revisit after staff feedback.
+- Dates/times are stored in UTC and displayed in the device's timezone;
+  "today" in the owner view and exports uses the UTC date, which can differ
+  from the station's local date near midnight.

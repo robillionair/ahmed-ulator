@@ -1,0 +1,13 @@
+{
+  "description": "The Ahmed-ulator \u2014 fuel, cash and shifts for a petrol station, counted in minutes.",
+  "name": "ahmed-ulator",
+  "private": true,
+  "scripts": {
+    "db:migrate:local": "npx wrangler d1 migrations apply ahmed-ulator --local",
+    "db:migrate:remote": "npx wrangler d1 migrations apply ahmed-ulator --remote",
+    "dev": "npx wrangler pages dev public",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}

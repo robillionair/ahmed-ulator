@@ -1,0 +1,22 @@
+# The Ahmed-ulator — Cloudflare Pages + Pages Functions + D1
+# No build step: Pages serves ./public as-is and runs ./functions as the API.
+
+name = "ahmed-ulator"
+compatibility_date = "2025-01-01"
+pages_build_output_dir = "public"
+
+# D1 database binding used by functions/api/[[path]].js as env.DB.
+# 1. Create the database:  npx wrangler d1 create ahmed-ulator
+# 2. Paste the database_id it prints below (replace the placeholder).
+# 3. Apply migrations:     npx wrangler d1 migrations apply ahmed-ulator --remote
+[[d1_databases]]
+binding = "DB"
+database_name = "ahmed-ulator"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# Optional station PIN. Do NOT put the real PIN in this file (public repo).
+# Set it as a secret instead:
+#   npx wrangler pages secret put APP_PIN
+# or in the Cloudflare dashboard: Pages project -> Settings -> Variables and secrets.
+# If APP_PIN is unset the app is open to anyone with the URL.
