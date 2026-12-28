@@ -6,13 +6,12 @@ compatibility_date = "2025-01-01"
 pages_build_output_dir = "public"
 
 # D1 database binding used by functions/api/[[path]].js as env.DB.
-# 1. Create the database:  npx wrangler d1 create ahmed-ulator
-# 2. Paste the database_id it prints below (replace the placeholder).
-# 3. Apply migrations:     npx wrangler d1 migrations apply ahmed-ulator --remote
+# Database "ahmed-ulator" created and migrations/0001_init.sql applied
+# remotely on 2026-12-28. database_id is an identifier, not a secret.
 [[d1_databases]]
 binding = "DB"
 database_name = "ahmed-ulator"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "8bb93649-6112-456e-b64f-b4e9164f111c"
 migrations_dir = "migrations"
 
 # Optional station PIN. Do NOT put the real PIN in this file (public repo).
