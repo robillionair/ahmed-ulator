@@ -39,6 +39,8 @@ const state = {
   entry: "",
   payment: "cash",
   exportRange: "month",
+  role: null,
+  draftFuels: null, // owner-editable copy while in Settings
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -141,15 +143,24 @@ function renderTill() {
             <div class="row-sub">${tr(s.payment)} · ${new Date(s.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</div>
           </div>
           <span class="row-amount">${formatIqd(s.amount_iqd)}</span>
-          <button data-delete="${s.id}">${tr("undo")}</button>
+          ${s.delete_requested_at
+            ? `<span class="badge">${tr("waitingAhmed")}</span>`
+            : `<button data-delete="${s.id}">${state.role === "owner" ? tr("undo") : tr("requestUndo")}</button>`}
         </div>`
         )
         .join("")
     : `<p class="muted">${tr("noSales")}</p>`;
   $$("#recent-sales [data-delete]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      await api(`sales/${btn.dataset.delete}`, { method: "DELETE" });
-      await refresh();
+      btn.disabled = true;
+      try {
+        const result = await api(`sales/${btn.dataset.delete}`, { method: "DELETE" });
+        await refresh();
+        if (result.pendingApproval) showMessage("#till-message", tr("undoRequested"));
+      } catch {
+        btn.disabled = false;
+        showMessage("#till-message", tr("error"));
+      }
     });
   });
 }
@@ -267,6 +278,36 @@ function renderBalance() {
 
 function renderOwner() {
   const { todaySales, history } = state.data;
+  const pending = state.data.pendingDeleteRequests || [];
+  $("#pending-panel").hidden = state.role !== "owner" || pending.length === 0;
+  $("#pending-list").innerHTML = pending
+    .map(
+      (s) => `
+      <div class="row">
+        <div>
+          <div class="row-main">${esc(s.fuel_name)} · ${formatLitres(s.litres)}</div>
+          <div class="row-sub">${tr(s.payment)} · ${new Date(s.created_at).toLocaleString()}</div>
+        </div>
+        <span class="row-amount">${formatIqd(s.amount_iqd)}</span>
+        <button data-approve="${s.id}">${tr("approve")}</button>
+        <button data-reject="${s.id}">${tr("reject")}</button>
+      </div>`
+    )
+    .join("");
+  $$("#pending-list [data-approve], #pending-list [data-reject]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      const action = btn.dataset.approve ? "approve-delete" : "reject-delete";
+      const id = btn.dataset.approve || btn.dataset.reject;
+      try {
+        await api(`sales/${id}/${action}`, { method: "POST", body: "{}" });
+        await refresh();
+      } catch {
+        btn.disabled = false;
+        alert(tr("error"));
+      }
+    });
+  });
   const summary = summariseSales(todaySales);
   $("#owner-today").innerHTML = `
     <div class="row"><span class="row-main">${tr("total")} · ${summary.count} ${tr("salesCount")}</span><span class="row-amount">${formatIqd(summary.total)}</span></div>
@@ -297,15 +338,31 @@ function renderSettings() {
   const { settings, fuels } = state.data;
   $("#station-name").value = settings.stationName;
   $("#station-location").value = settings.stationLocation;
-  $("#fuel-settings").innerHTML = fuels
+  if (!state.draftFuels) {
+    state.draftFuels = fuels.map((f) => ({ id: f.id, name: f.name, price_per_litre: f.price_per_litre, active: true }));
+  }
+  $("#fuel-settings").innerHTML = state.draftFuels
     .map(
-      (fuel) => `
+      (fuel, i) => `
       <div class="fuel-setting-row">
-        <input type="text" value="${esc(fuel.name)}" data-fuel-name="${fuel.id}" aria-label="${tr("fuelName")}" />
-        <input type="number" inputmode="numeric" min="0" value="${fuel.price_per_litre}" data-fuel-price="${fuel.id}" aria-label="${tr("pricePerLitre")}" />
+        <input type="text" value="${esc(fuel.name)}" data-draft-name="${i}" aria-label="${tr("fuelName")}" />
+        <input type="number" inputmode="numeric" min="0" value="${fuel.price_per_litre}" data-draft-price="${i}" aria-label="${tr("pricePerLitre")}" />
+        <button data-remove-fuel="${i}">${tr("removeFuel")}</button>
       </div>`
     )
     .join("");
+  $$("#fuel-settings [data-draft-name]").forEach((input) =>
+    input.addEventListener("input", () => (state.draftFuels[Number(input.dataset.draftName)].name = input.value))
+  );
+  $$("#fuel-settings [data-draft-price]").forEach((input) =>
+    input.addEventListener("input", () => (state.draftFuels[Number(input.dataset.draftPrice)].price_per_litre = Number(input.value) || 0))
+  );
+  $$("#fuel-settings [data-remove-fuel]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      state.draftFuels.splice(Number(btn.dataset.removeFuel), 1);
+      renderSettings();
+    })
+  );
 }
 
 function renderHeader() {
@@ -321,6 +378,15 @@ function renderHeader() {
 
 function renderAll() {
   applyLanguage();
+  if (state.data.role) state.role = state.data.role;
+  const isOwner = state.role === "owner";
+  $$(".tab").forEach((tab) => {
+    if (tab.dataset.view === "owner" || tab.dataset.view === "settings") tab.hidden = !isOwner;
+  });
+  const pendingCount = (state.data.pendingDeleteRequests || []).length;
+  const badge = $("#pending-badge");
+  badge.hidden = !isOwner || pendingCount === 0;
+  badge.textContent = pendingCount ? String(pendingCount) : "";
   renderHeader();
   renderTill();
   renderEndShift();
@@ -474,12 +540,23 @@ function wireEvents() {
   });
   $("#download-excel").addEventListener("click", () => downloadExcel().catch(() => alert(tr("error"))));
 
+  $("#add-fuel").addEventListener("click", () => {
+    if (!state.draftFuels) renderSettings();
+    state.draftFuels.push({ name: "", price_per_litre: 0, active: true });
+    renderSettings();
+    const inputs = $$("#fuel-settings [data-draft-name]");
+    inputs[inputs.length - 1]?.focus();
+  });
+
   $("#save-settings").addEventListener("click", async () => {
-    const fuels = state.data.fuels.map((fuel) => ({
-      id: fuel.id,
-      name: $(`[data-fuel-name="${fuel.id}"]`).value,
-      price_per_litre: Number($(`[data-fuel-price="${fuel.id}"]`).value) || 0,
-    }));
+    // Fuels removed from the draft are deactivated server-side; new rows
+    // (no id) are inserted. Historical sales keep their snapshot.
+    const draft = state.draftFuels || [];
+    const keptIds = new Set(draft.filter((f) => f.id).map((f) => f.id));
+    const fuels = [
+      ...draft.filter((f) => f.name.trim()),
+      ...state.data.fuels.filter((f) => !keptIds.has(f.id)).map((f) => ({ id: f.id, active: false })),
+    ];
     try {
       await api("settings", {
         method: "PUT",
@@ -489,6 +566,7 @@ function wireEvents() {
           fuels,
         }),
       });
+      state.draftFuels = null;
       await refresh();
       showMessage("#settings-message", tr("saved"));
     } catch {
@@ -496,19 +574,49 @@ function wireEvents() {
     }
   });
 
-  $("#start-fresh").addEventListener("click", async () => {
-    if (!confirm(tr("confirmFresh"))) return;
-    await api("reset", { method: "POST", body: JSON.stringify({ demo: false }) });
-    $("#denominations").innerHTML = "";
-    $("#meters").innerHTML = "";
-    await refresh();
-  });
-  $("#load-demo").addEventListener("click", async () => {
-    if (!confirm(tr("confirmFresh"))) return;
-    await api("reset", { method: "POST", body: JSON.stringify({ demo: true }) });
-    $("#denominations").innerHTML = "";
-    $("#meters").innerHTML = "";
-    await refresh();
+  // Start fresh / Load demo: in-page two-tap confirm instead of window
+  // confirm(), which some phone in-app browsers silently suppress — the
+  // button looked dead. First tap arms it, second tap runs it, and the
+  // result is always shown.
+  const armable = (selector, demo, doneKey) => {
+    const btn = $(selector);
+    let armed = false;
+    let timer = null;
+    btn.addEventListener("click", async () => {
+      if (!armed) {
+        armed = true;
+        btn.dataset.label = btn.textContent;
+        btn.textContent = tr("confirmFreshTap");
+        timer = setTimeout(() => {
+          armed = false;
+          btn.textContent = btn.dataset.label;
+        }, 5000);
+        return;
+      }
+      clearTimeout(timer);
+      armed = false;
+      btn.disabled = true;
+      try {
+        await api("reset", { method: "POST", body: JSON.stringify({ demo }) });
+        $("#denominations").innerHTML = "";
+        $("#meters").innerHTML = "";
+        state.draftFuels = null;
+        await refresh();
+        showMessage("#settings-message", tr(doneKey));
+      } catch {
+        showMessage("#settings-message", tr("error"));
+      } finally {
+        btn.disabled = false;
+        btn.textContent = btn.dataset.label || btn.textContent;
+      }
+    });
+  };
+  armable("#start-fresh", false, "freshDone");
+  armable("#load-demo", true, "demoLoaded");
+
+  $("#switch-user").addEventListener("click", async () => {
+    await api("logout", { method: "POST", body: "{}" }).catch(() => {});
+    window.location.reload();
   });
 }
 
@@ -517,6 +625,7 @@ async function init() {
   buildKeypad();
   wireEvents();
   const auth = await api("auth").catch(() => ({ pinRequired: false, authed: true }));
+  state.role = auth.role || null;
   if (auth.pinRequired && !auth.authed) {
     $("#pin-screen").hidden = false;
     document.body.classList.add("pin-open");
@@ -530,7 +639,8 @@ async function init() {
       pinSubmit.disabled = true;
       $("#pin-error").hidden = true;
       try {
-        await api("login", { method: "POST", body: JSON.stringify({ pin: pinInput.value }) });
+        const login = await api("login", { method: "POST", body: JSON.stringify({ pin: pinInput.value }) });
+        state.role = login.role || null;
         pinInput.blur(); // dismiss the phone keyboard before showing the till
         $("#pin-screen").hidden = true;
         document.body.classList.remove("pin-open");

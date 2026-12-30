@@ -1,5 +1,7 @@
 // The Ahmed-ulator API — Cloudflare Pages Function (catch-all under /api/).
-// Storage: D1 binding `DB`. Optional shared station PIN via env APP_PIN.
+// Storage: D1 binding `DB`. Role PINs via env secrets OWNER_PIN (Ahmed) and
+// CASHIER_PIN (workers). Legacy APP_PIN is accepted as the owner PIN until
+// OWNER_PIN is set. PINs are never committed to this public repo.
 //
 // Routes:
 //   GET    /api/auth            -> { pinRequired, authed, pinLength }
@@ -8,7 +10,11 @@
 //                                  today's sales, closed-shift history
 //   POST   /api/sales           { fuelId, litres } or { fuelId, amountIqd },
 //                                  payment: cash|card|credit
-//   DELETE /api/sales/:id       -> delete a sale in the open shift (undo)
+//   DELETE /api/sales/:id       -> owner: void sale now; cashier: request
+//                                  owner approval (sale still counts)
+//   POST   /api/sales/:id/approve-delete  owner only
+//   POST   /api/sales/:id/reject-delete   owner only
+//   POST   /api/logout          -> clear session cookie (switch user)
 //   POST   /api/shift/close     { countedCash, denominations, expenses,
 //                                  reason, meters }
 //   GET    /api/export?from=YYYY-MM-DD&to=YYYY-MM-DD -> shifts + sales rows
@@ -20,6 +26,7 @@ const DEFAULT_FUELS = [
   { name: "Regular", price_per_litre: 600 },
   { name: "Normal", price_per_litre: 750 },
   { name: "Premium", price_per_litre: 900 },
+  { name: "Super", price_per_litre: 1250 },
   { name: "Diesel", price_per_litre: 650 },
 ];
 
@@ -42,9 +49,16 @@ function roundLitres(v) {
 }
 
 // ---- PIN auth -------------------------------------------------------------
-// Session cookie value is HMAC-SHA256(APP_PIN, fixed label), so no session
-// table is needed and the PIN itself never leaves the server.
-async function sessionToken(pin) {
+// Two roles: owner (Ahmed, OWNER_PIN, legacy APP_PIN as fallback) and
+// cashier (CASHIER_PIN). Session cookie value is HMAC-SHA256(pin, role
+// label), so no session table is needed and PINs never leave the server.
+// Role is derived server-side from the cookie on every request; the UI
+// hiding owner screens is only a convenience, never the enforcement.
+function ownerPin(env) { return env.OWNER_PIN || env.APP_PIN || ""; }
+function cashierPin(env) { return env.CASHIER_PIN || ""; }
+function pinRequired(env) { return Boolean(ownerPin(env) || cashierPin(env)); }
+
+async function sessionToken(pin, role) {
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(pin),
@@ -52,16 +66,27 @@ async function sessionToken(pin) {
     false,
     ["sign"]
   );
-  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode("ahmed-ulator-session-v1"));
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`ahmed-ulator-session-v2:${role}`));
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function isAuthed(request, env) {
-  if (!env.APP_PIN) return true;
+// Returns "owner", "cashier", or null. With no PINs configured the app is
+// open and treated as owner (local/demo use only).
+async function sessionRole(request, env) {
+  if (!pinRequired(env)) return "owner";
   const cookie = request.headers.get("cookie") || "";
   const match = cookie.match(/(?:^|;\s*)ahmed_session=([a-f0-9]+)/);
-  if (!match) return false;
-  return match[1] === (await sessionToken(env.APP_PIN));
+  if (!match) return null;
+  if (ownerPin(env) && match[1] === (await sessionToken(ownerPin(env), "owner"))) return "owner";
+  if (cashierPin(env) && match[1] === (await sessionToken(cashierPin(env), "cashier"))) return "cashier";
+  return null;
+}
+
+async function audit(db, saleId, action, actorRole) {
+  await db
+    .prepare("INSERT INTO sale_audit (sale_id, action, actor_role, created_at) VALUES (?, ?, ?, ?)")
+    .bind(saleId, action, actorRole, nowIso())
+    .run();
 }
 
 // ---- Seeding --------------------------------------------------------------
@@ -86,8 +111,8 @@ async function seedDemoSales(db) {
   // Clearly-labelled demo sales so the till can be tried immediately.
   // Wipe them with Settings -> Start fresh.
   const demo = [
-    [0, 50, "cash"], [1, 20, "cash"], [3, 80, "credit"], [1, 30, "card"],
-    [0, 10, "cash"], [2, 25, "cash"], [3, 40, "cash"], [1, 15, "cash"],
+    [0, 50, "cash"], [1, 20, "cash"], [4, 80, "credit"], [1, 30, "card"],
+    [0, 10, "cash"], [3, 25, "cash"], [4, 40, "cash"], [1, 15, "cash"],
   ];
   for (const [fuelIndex, litres, payment] of demo) {
     const fuel = fuels[fuelIndex] || fuels[0];
@@ -141,29 +166,39 @@ export async function onRequest(context) {
 
   try {
     if (path === "auth" && method === "GET") {
-      // pinLength lets the client auto-submit once the PIN is complete
-      // (length only — the PIN itself never leaves the server).
+      const role = await sessionRole(request, env);
       return json({
-        pinRequired: Boolean(env.APP_PIN),
-        authed: await isAuthed(request, env),
-        pinLength: env.APP_PIN ? String(env.APP_PIN).length : 0,
+        pinRequired: pinRequired(env),
+        authed: Boolean(role),
+        role,
+        pinLength: pinRequired(env) ? 4 : 0,
       });
     }
     if (path === "login" && method === "POST") {
-      if (!env.APP_PIN) return json({ ok: true });
+      if (!pinRequired(env)) return json({ ok: true, role: "owner" });
       const body = await request.json().catch(() => ({}));
-      if (String(body.pin || "") !== String(env.APP_PIN)) {
-        return json({ error: "wrong_pin" }, 401);
-      }
-      const token = await sessionToken(env.APP_PIN);
-      return json({ ok: true }, 200, {
+      const pin = String(body.pin || "");
+      let role = null;
+      if (ownerPin(env) && pin === String(ownerPin(env))) role = "owner";
+      else if (cashierPin(env) && pin === String(cashierPin(env))) role = "cashier";
+      if (!role) return json({ error: "wrong_pin" }, 401);
+      const token = await sessionToken(pin, role);
+      return json({ ok: true, role }, 200, {
         "set-cookie": `ahmed_session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}`,
       });
     }
+    if (path === "logout" && method === "POST") {
+      return json({ ok: true }, 200, {
+        "set-cookie": "ahmed_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0",
+      });
+    }
 
-    if (!(await isAuthed(request, env))) {
+    const role = await sessionRole(request, env);
+    if (!role) {
       return json({ error: "unauthorized" }, 401);
     }
+    const ownerOnly = () =>
+      role === "owner" ? null : json({ error: "owner_only" }, 403);
 
     await ensureSeeded(db);
 
@@ -172,11 +207,11 @@ export async function onRequest(context) {
       const fuels = (await db.prepare("SELECT * FROM fuels WHERE active = 1 ORDER BY sort_order").all()).results;
       const shift = await openShift(db);
       const shiftSales = (
-        await db.prepare("SELECT * FROM sales WHERE shift_id = ? ORDER BY id DESC").bind(shift.id).all()
+        await db.prepare("SELECT * FROM sales WHERE shift_id = ? AND voided_at IS NULL ORDER BY id DESC").bind(shift.id).all()
       ).results;
       const today = nowIso().slice(0, 10);
       const todaySales = (
-        await db.prepare("SELECT * FROM sales WHERE substr(created_at, 1, 10) = ? ORDER BY id DESC").bind(today).all()
+        await db.prepare("SELECT * FROM sales WHERE substr(created_at, 1, 10) = ? AND voided_at IS NULL ORDER BY id DESC").bind(today).all()
       ).results;
       const history = (
         await db.prepare("SELECT * FROM shifts WHERE status = 'closed' ORDER BY id DESC LIMIT 60").all()
@@ -185,7 +220,7 @@ export async function onRequest(context) {
       for (const closed of history) {
         const totals = await db
           .prepare(
-            "SELECT COUNT(*) AS n, COALESCE(SUM(amount_iqd),0) AS total, COALESCE(SUM(litres),0) AS litres FROM sales WHERE shift_id = ?"
+            "SELECT COUNT(*) AS n, COALESCE(SUM(amount_iqd),0) AS total, COALESCE(SUM(litres),0) AS litres FROM sales WHERE shift_id = ? AND voided_at IS NULL"
           )
           .bind(closed.id)
           .first();
@@ -193,7 +228,15 @@ export async function onRequest(context) {
         closed.sales_total = totals.total;
         closed.sales_litres = totals.litres;
       }
-      return json({ settings, fuels, shift, shiftSales, todaySales, history });
+      const pendingDeleteRequests =
+        role === "owner"
+          ? (await db
+              .prepare(
+                "SELECT * FROM sales WHERE delete_requested_at IS NOT NULL AND voided_at IS NULL ORDER BY delete_requested_at, id"
+              )
+              .all()).results
+          : [];
+      return json({ settings, fuels, shift, shiftSales, todaySales, history, role, pendingDeleteRequests });
     }
 
     if (path === "sales" && method === "POST") {
@@ -224,20 +267,64 @@ export async function onRequest(context) {
 
     const deleteMatch = path.match(/^sales\/(\d+)$/);
     if (deleteMatch && method === "DELETE") {
+      const saleId = Number(deleteMatch[1]);
       const shift = await openShift(db);
-      const result = await db
-        .prepare("DELETE FROM sales WHERE id = ? AND shift_id = ?")
-        .bind(Number(deleteMatch[1]), shift.id)
+      const sale = await db
+        .prepare("SELECT * FROM sales WHERE id = ? AND shift_id = ? AND voided_at IS NULL")
+        .bind(saleId, shift.id)
+        .first();
+      if (!sale) return json({ error: "not_found_or_closed" }, 404);
+      if (role === "owner") {
+        await db
+          .prepare("UPDATE sales SET voided_at = ?, voided_by = 'owner', delete_requested_at = NULL, delete_requested_by = NULL WHERE id = ?")
+          .bind(nowIso(), saleId)
+          .run();
+        await audit(db, saleId, sale.delete_requested_at ? "delete_approved" : "deleted_by_owner", "owner");
+        return json({ ok: true, voided: true });
+      }
+      // Cashier: never deletes directly. The sale stays in every total
+      // until Ahmed approves the request.
+      if (!sale.delete_requested_at) {
+        await db
+          .prepare("UPDATE sales SET delete_requested_at = ?, delete_requested_by = 'cashier' WHERE id = ?")
+          .bind(nowIso(), saleId)
+          .run();
+        await audit(db, saleId, "delete_requested", "cashier");
+      }
+      return json({ ok: true, pendingApproval: true }, 202);
+    }
+
+    const decideMatch = path.match(/^sales\/(\d+)\/(approve-delete|reject-delete)$/);
+    if (decideMatch && method === "POST") {
+      const denied = ownerOnly();
+      if (denied) return denied;
+      const saleId = Number(decideMatch[1]);
+      const sale = await db
+        .prepare("SELECT * FROM sales WHERE id = ? AND voided_at IS NULL AND delete_requested_at IS NOT NULL")
+        .bind(saleId)
+        .first();
+      if (!sale) return json({ error: "no_pending_request" }, 404);
+      if (decideMatch[2] === "approve-delete") {
+        await db
+          .prepare("UPDATE sales SET voided_at = ?, voided_by = 'owner', delete_requested_at = NULL, delete_requested_by = NULL WHERE id = ?")
+          .bind(nowIso(), saleId)
+          .run();
+        await audit(db, saleId, "delete_approved", "owner");
+        return json({ ok: true, voided: true });
+      }
+      await db
+        .prepare("UPDATE sales SET delete_requested_at = NULL, delete_requested_by = NULL WHERE id = ?")
+        .bind(saleId)
         .run();
-      if (!result.meta.changes) return json({ error: "not_found_or_closed" }, 404);
-      return json({ ok: true });
+      await audit(db, saleId, "delete_rejected", "owner");
+      return json({ ok: true, rejected: true });
     }
 
     if (path === "shift/close" && method === "POST") {
       const body = await request.json().catch(() => ({}));
       const shift = await openShift(db);
       const cashRow = await db
-        .prepare("SELECT COALESCE(SUM(amount_iqd),0) AS total FROM sales WHERE shift_id = ? AND payment = 'cash'")
+        .prepare("SELECT COALESCE(SUM(amount_iqd),0) AS total FROM sales WHERE shift_id = ? AND payment = 'cash' AND voided_at IS NULL")
         .bind(shift.id)
         .first();
       const expenses = roundIqd(body.expenses);
@@ -266,11 +353,13 @@ export async function onRequest(context) {
     }
 
     if (path === "export" && method === "GET") {
+      const denied = ownerOnly();
+      if (denied) return denied;
       const from = url.searchParams.get("from") || "0000-01-01";
       const to = url.searchParams.get("to") || "9999-12-31";
       const sales = (
         await db
-          .prepare("SELECT * FROM sales WHERE substr(created_at, 1, 10) BETWEEN ? AND ? ORDER BY created_at, id")
+          .prepare("SELECT * FROM sales WHERE substr(created_at, 1, 10) BETWEEN ? AND ? AND voided_at IS NULL ORDER BY created_at, id")
           .bind(from, to)
           .all()
       ).results;
@@ -287,7 +376,7 @@ export async function onRequest(context) {
                     COALESCE(SUM(CASE WHEN payment='cash' THEN amount_iqd ELSE 0 END),0) AS cash_total,
                     COALESCE(SUM(CASE WHEN payment='card' THEN amount_iqd ELSE 0 END),0) AS card_total,
                     COALESCE(SUM(CASE WHEN payment='credit' THEN amount_iqd ELSE 0 END),0) AS credit_total
-             FROM sales WHERE shift_id = ?`
+             FROM sales WHERE shift_id = ? AND voided_at IS NULL`
           )
           .bind(shift.id)
           .first();
@@ -304,24 +393,57 @@ export async function onRequest(context) {
     }
 
     if (path === "settings" && method === "PUT") {
+      const denied = ownerOnly();
+      if (denied) return denied;
       const body = await request.json().catch(() => ({}));
       if (body.stationName !== undefined) await setSetting(db, "station_name", String(body.stationName).slice(0, 120));
       if (body.stationLocation !== undefined) {
         await setSetting(db, "station_location", String(body.stationLocation).slice(0, 120));
       }
       if (Array.isArray(body.fuels)) {
+        // Owner-editable fuel list: entries with an id update (or deactivate
+        // with active:false — historical sales keep their name/price
+        // snapshot), entries without an id are new fuels Ahmed added.
+        const activeCount = body.fuels.filter((f) => f.active !== false).length;
+        if (activeCount < 1) return json({ error: "need_one_fuel" }, 400);
+        // The submitted list is the full fuel list: existing active fuels
+        // missing from it (or marked active:false) are deactivated.
+        const keptIds = new Set(body.fuels.filter((f) => f.id && f.active !== false).map((f) => Number(f.id)));
+        const existing = (await db.prepare("SELECT id FROM fuels WHERE active = 1").all()).results;
+        for (const row of existing) {
+          if (!keptIds.has(row.id)) {
+            await db.prepare("UPDATE fuels SET active = 0 WHERE id = ?").bind(row.id).run();
+          }
+        }
+        let nextSort = (await db.prepare("SELECT COALESCE(MAX(sort_order), -1) AS m FROM fuels").first()).m + 1;
         for (const fuel of body.fuels) {
-          await db
-            .prepare("UPDATE fuels SET name = ?, price_per_litre = ? WHERE id = ?")
-            .bind(String(fuel.name || "Fuel").slice(0, 60), Math.max(0, roundIqd(fuel.price_per_litre)), Number(fuel.id))
-            .run();
+          const name = String(fuel.name || "").trim().slice(0, 60);
+          const price = Math.max(0, roundIqd(fuel.price_per_litre));
+          if (fuel.id) {
+            if (fuel.active === false) {
+              await db.prepare("UPDATE fuels SET active = 0 WHERE id = ?").bind(Number(fuel.id)).run();
+            } else if (name) {
+              await db
+                .prepare("UPDATE fuels SET name = ?, price_per_litre = ?, active = 1 WHERE id = ?")
+                .bind(name, price, Number(fuel.id))
+                .run();
+            }
+          } else if (name && fuel.active !== false) {
+            await db
+              .prepare("INSERT INTO fuels (name, price_per_litre, sort_order, active) VALUES (?, ?, ?, 1)")
+              .bind(name, price, nextSort++)
+              .run();
+          }
         }
       }
       return json({ ok: true, settings: await getSettings(db) });
     }
 
     if (path === "reset" && method === "POST") {
+      const denied = ownerOnly();
+      if (denied) return denied;
       const body = await request.json().catch(() => ({}));
+      await db.prepare("DELETE FROM sale_audit").run();
       await db.prepare("DELETE FROM sales").run();
       await db.prepare("DELETE FROM shifts").run();
       await setSetting(db, "demo", body.demo ? "1" : "0");

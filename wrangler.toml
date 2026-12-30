@@ -14,8 +14,10 @@ database_name = "ahmed-ulator"
 database_id = "8bb93649-6112-456e-b64f-b4e9164f111c"
 migrations_dir = "migrations"
 
-# Optional station PIN. Do NOT put the real PIN in this file (public repo).
-# Set it as a secret instead:
-#   npx wrangler pages secret put APP_PIN
+# Role PINs. Do NOT put real PINs in this file (public repo).
+# Set them as secrets instead:
+#   npx wrangler pages secret put OWNER_PIN
+#   npx wrangler pages secret put CASHIER_PIN
 # or in the Cloudflare dashboard: Pages project -> Settings -> Variables and secrets.
-# If APP_PIN is unset the app is open to anyone with the URL.
+# Legacy APP_PIN is accepted as the owner PIN. If no PINs are set the app is
+# open to anyone with the URL.

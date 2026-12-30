@@ -26,10 +26,15 @@ same address from anywhere to check today's numbers and past shifts.
   for Today / This week / This month / a custom date range.
 - **Languages** — English (default), Kurdish, Arabic, with proper RTL layout.
   The choice is remembered per device. Numerals stay Western (0–9).
-- **Settings** — station name/location, fuel names and IQD price per litre,
-  start fresh (wipe demo data), reload demo data.
-- **Optional station PIN** — set `APP_PIN` (see below) and the till asks for
-  it once per device.
+- **Settings** (owner only) — station name/location, fuel names and IQD price
+  per litre, add/remove fuel options (default set includes Super), start
+  fresh (wipe demo data; tap twice to confirm), reload demo data.
+- **Two PIN roles** — owner PIN (`OWNER_PIN`, Ahmed) and cashier PIN
+  (`CASHIER_PIN`, workers). Cashiers sell and close shifts, but cannot
+  change settings/fuels, export, or start fresh, and their Undo becomes a
+  request Ahmed approves or rejects in the Owner view. A sale with a pending
+  request still counts in totals until Ahmed approves; approved deletes void
+  the sale (audit trail kept), they are not hard-deleted.
 
 The app ships with clearly labelled **demo data** ("Demo Station") so it can be
 tried immediately. Use **Settings → Start fresh** before real use.
@@ -104,10 +109,12 @@ In the Pages project → **Settings → Bindings → Add → D1 database**:
 
 Then **Settings → Variables and Secrets → Add → Secret**:
 
-- Name: `APP_PIN`, value: a PIN the station staff will type once per device.
+- Name: `OWNER_PIN`, value: Ahmed's owner PIN.
+- Name: `CASHIER_PIN`, value: the workers' cashier PIN.
+  (Legacy `APP_PIN` is still accepted as the owner PIN if `OWNER_PIN` is unset.)
 
-> If `APP_PIN` is not set, **anyone who knows the URL can see and change the
-> station's numbers.** Set it before real use. Never commit the PIN to this
+> If no PINs are set, **anyone who knows the URL can see and change the
+> station's numbers.** Set them before real use. Never commit PINs to this
 > repo.
 
 Redeploy after adding the binding/secret (**Deployments → ⋯ → Retry
@@ -187,21 +194,21 @@ npx wrangler d1 migrations apply ahmed-ulator --local
 npx wrangler pages dev public              # http://localhost:8788
 ```
 
-For a local PIN, create `.dev.vars` (git-ignored) containing `APP_PIN=` followed by your chosen PIN.
+For a local PIN, create `.dev.vars` (git-ignored) containing `OWNER_PIN=` and `CASHIER_PIN=` lines with your chosen PINs.
 
 ## Known limitations / still to confirm with the station
 
 - **Fuel names and prices are placeholders** (Regular 600, Normal 750,
-  Premium 900, Diesel 650 IQD/L). They must be replaced with the station's
+  Premium 900, Super 1250, Diesel 650 IQD/L). They must be replaced with the station's
   real grades and prices — the plan is to trim v1 against the station's
   existing Excel sheet once it is available.
 - **Kurdish and Arabic translations are provisional** and need checking by a
   native speaker (ideally station staff) before relying on them.
 - Whether customers usually order by **litres or by money amount** is
   unconfirmed; the till supports both, with litres as the default.
-- One shared PIN for the whole station (no per-person accounts or audit
-  trail), no offline mode, no tank/delivery tracking — all deliberate v1
-  scope decisions, to revisit after staff feedback.
+- Two role PINs (owner/cashier), no per-person accounts; undo/delete
+  requests and approvals are audit-logged by role. No offline mode, no
+  tank/delivery tracking — deliberate v1 scope, to revisit after feedback.
 - Dates/times are stored in UTC and displayed in the device's timezone;
   "today" in the owner view and exports uses the UTC date, which can differ
   from the station's local date near midnight.

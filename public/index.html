@@ -7,7 +7,7 @@
   <meta name="description" content="Fuel, cash and shifts — counted in minutes." />
   <!-- Relative paths only: the app must work at a domain root AND under a
        subpath such as robillionair.com/ahmed-ulator/ (see README). -->
-  <link rel="stylesheet" href="./styles.css?v=2" />
+  <link rel="stylesheet" href="./styles.css?v=3" />
 </head>
 <body>
   <div id="pin-screen" class="pin-screen" hidden>
@@ -33,6 +33,7 @@
           <span id="demo-badge" class="badge" hidden></span>
         </div>
       </div>
+      <button id="switch-user" class="btn-secondary btn-small" data-i18n="switchUser"></button>
       <div class="lang-switch" role="group" aria-label="Language">
         <button data-lang="en">EN</button>
         <button data-lang="ku">کوردی</button>
@@ -43,7 +44,7 @@
     <nav class="tabs" role="tablist">
       <button data-view="till" class="tab active" data-i18n="till"></button>
       <button data-view="endshift" class="tab" data-i18n="endShift"></button>
-      <button data-view="owner" class="tab" data-i18n="owner"></button>
+      <button data-view="owner" class="tab"><span data-i18n="owner"></span> <span id="pending-badge" class="badge" hidden></span></button>
       <button data-view="settings" class="tab" data-i18n="settings"></button>
     </nav>
 
@@ -146,6 +147,11 @@
 
       <!-- ============ OWNER ============ -->
       <section id="view-owner" class="view" hidden>
+        <div class="panel" id="pending-panel" hidden>
+          <h2 data-i18n="pendingDeletes"></h2>
+          <div id="pending-list"></div>
+        </div>
+
         <div class="panel">
           <h2 data-i18n="todayTotal"></h2>
           <div id="owner-today"></div>
@@ -189,6 +195,7 @@
         <div class="panel">
           <h2 data-i18n="fuels"></h2>
           <div id="fuel-settings"></div>
+          <button id="add-fuel" class="btn-secondary" data-i18n="addFuel"></button>
           <button id="save-settings" class="btn-primary btn-large" data-i18n="save"></button>
           <p id="settings-message" class="message" hidden></p>
         </div>
@@ -210,6 +217,6 @@
     </footer>
   </div>
 
-  <script type="module" src="./js/app.js?v=2"></script>
+  <script type="module" src="./js/app.js?v=3"></script>
 </body>
 </html>
