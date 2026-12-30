@@ -204,8 +204,8 @@ For a local PIN, create `.dev.vars` (git-ignored) containing `OWNER_PIN=` and `C
   existing Excel sheet once it is available.
 - **Kurdish and Arabic translations are provisional** and need checking by a
   native speaker (ideally station staff) before relying on them.
-- Whether customers usually order by **litres or by money amount** is
-  unconfirmed; the till supports both, with litres as the default.
+- Customers usually order by **money amount** (Ahmed, 2026-12-30), so
+  amount is the till's default/first entry mode; litres is one tap away.
 - Two role PINs (owner/cashier), no per-person accounts; undo/delete
   requests and approvals are audit-logged by role. No offline mode, no
   tank/delivery tracking — deliberate v1 scope, to revisit after feedback.
@@ -227,3 +227,41 @@ Cloudflare Pages secret (Settings → Variables and Secrets), or an owner
 session cookie. Cashier sessions are rejected. If `EVENTS_TOKEN` is not set
 and there is no owner session, the endpoint fails closed with
 `503 events_not_configured`. Never commit the token to this repo.
+
+## Daily summary API (for Ahmed's Muse)
+
+`GET /api/summary?date=YYYY-MM-DD` answers "how many litres of each fuel
+were sold, and how much money was made that day?" Omit `date` for today,
+or use `?from=YYYY-MM-DD&to=YYYY-MM-DD` for a range. Days are station
+days in **Asia/Baghdad** (UTC+3, no DST): a Baghdad day runs
+21:00 UTC the previous evening to 21:00 UTC. (The till UI's "today"
+still uses the UTC date; the summary endpoint is the Baghdad-correct
+one for reporting.)
+
+Response: `date` (or `from`/`to`), `timezone`, `fuels[]`
+(`fuel_name`, `litres`, `amount_iqd`, `sales`), `totals`
+(`litres`, `amount_iqd`, `sales`), `payments[]`
+(`payment`, `amount_iqd`, `sales`), and `pending_delete_requests`
+(`sales`, `amount_iqd`). Voided sales are excluded;
+delete-requested-but-not-yet-approved sales still count, matching the
+till totals rule.
+
+Auth is the same as the events API: `Authorization: Bearer
+<EVENTS_TOKEN>` or an owner session. Cashier sessions and unauthenticated
+calls are rejected; if `EVENTS_TOKEN` is unset the endpoint fails closed
+with `503 events_not_configured`.
+
+## Recording a sale via Muse
+
+Ahmed can tell his Muse e.g. "50 litres Super cash" and it records the
+sale: `POST /api/sales` with `Authorization: Bearer <EVENTS_TOKEN>`
+(same secret as events/summary; owner session also works, cashier
+sessions are rejected on this path). Body fields: `fuel` (name,
+case-insensitive) or `fuelId`; `litres` and/or `amountIqd` (the missing
+one is computed from the fuel's current price, same as the till);
+`payment` (`cash` default, `card`, `credit`); optional `created_at`
+ISO timestamp (defaults to now); optional `client_request_id` —
+retries with the same id return the original sale with
+`deduped: true` instead of double-recording. The sale is audit-logged
+as `sale_created` by actor `muse`, so it appears in the events feed and
+daily summary like any till sale.

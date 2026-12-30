@@ -8,7 +8,7 @@ import { onRequest } from "../functions/api/[[path]].js";
 
 function makeEnv() {
   const sqlite = new DatabaseSync(":memory:");
-  for (const file of ["0001_init.sql", "0002_roles_delete_requests.sql"]) {
+  for (const file of ["0001_init.sql", "0002_roles_delete_requests.sql", "0003_muse_sale_recording.sql"]) {
     sqlite.exec(readFileSync(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
   }
   const db = {
@@ -214,4 +214,124 @@ test("events endpoint: token or owner only, since_id polling", async () => {
   delete env.EVENTS_TOKEN;
   const req3 = new Request("http://test/api/events", { headers: { authorization: "Bearer test-events-token" } });
   assert.equal((await onRequest({ request: req3, env })).status, 503);
+});
+
+test("summary endpoint: per-fuel litres/money for a Baghdad day, token or owner only", async () => {
+  const { env, sqlite } = makeEnv();
+  env.EVENTS_TOKEN = "test-events-token";
+  const owner = await login(env, "0001");
+  const cashier = await login(env, "0002");
+  await call(env, "POST", "reset", { body: { demo: false }, cookie: owner.cookie });
+  let fuels = (await call(env, "GET", "state", { cookie: owner.cookie })).data.fuels;
+  await call(env, "PUT", "settings", {
+    body: { fuels: [...fuels, { name: "Diesel", price_per_litre: 650 }] },
+    cookie: owner.cookie,
+  });
+  fuels = (await call(env, "GET", "state", { cookie: owner.cookie })).data.fuels;
+  const regular = fuels.find((f) => f.name === "Super");
+  const diesel = fuels.find((f) => f.name === "Diesel");
+
+  // Insert sales directly with controlled UTC timestamps.
+  // Baghdad day 2026-12-30 = 2026-12-29T21:00Z .. 2026-12-30T21:00Z.
+  const shiftId = sqlite.prepare("SELECT id FROM shifts WHERE status='open'").get().id;
+  const insert = sqlite.prepare(
+    `INSERT INTO sales (shift_id, fuel_id, fuel_name, price_per_litre, litres, amount_iqd, payment, created_at, delete_requested_at, voided_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  // In-day: 2026-12-30 01:00 Baghdad = 2026-12-29T22:00Z (previous UTC date!)
+  insert.run(shiftId, regular.id, "Super", 600, 10, 6000, "cash", "2026-12-29T22:00:00.000Z", null, null);
+  insert.run(shiftId, regular.id, "Super", 600, 5, 3000, "card", "2026-12-30T10:00:00.000Z", "2026-12-30T10:05:00.000Z", null); // pending delete: still counts
+  insert.run(shiftId, diesel.id, "Diesel", 650, 20, 13000, "cash", "2026-12-30T20:59:59.000Z", null, null);
+  insert.run(shiftId, diesel.id, "Diesel", 650, 99, 64350, "cash", "2026-12-30T12:00:00.000Z", null, "2026-12-30T12:30:00.000Z"); // voided: excluded
+  insert.run(shiftId, regular.id, "Super", 600, 7, 4200, "cash", "2026-12-30T21:00:00.000Z", null, null); // next Baghdad day
+
+  assert.equal((await call(env, "GET", "summary?date=2026-12-30")).status, 401);
+  assert.equal((await call(env, "GET", "summary?date=2026-12-30", { cookie: cashier.cookie })).status, 401);
+  assert.equal((await call(env, "GET", "summary?date=30-12-2026", { cookie: owner.cookie })).status, 400);
+
+  const req = new Request("http://test/api/summary?date=2026-12-30", {
+    headers: { authorization: "Bearer test-events-token" },
+  });
+  const res = await onRequest({ request: req, env });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.date, "2026-12-30");
+  assert.equal(data.timezone, "Asia/Baghdad");
+  assert.deepEqual(data.fuels, [
+    { fuel_name: "Diesel", litres: 20, amount_iqd: 13000, sales: 1 },
+    { fuel_name: "Super", litres: 15, amount_iqd: 9000, sales: 2 },
+  ]);
+  assert.deepEqual(data.totals, { litres: 35, amount_iqd: 22000, sales: 3 });
+  assert.deepEqual(data.payments, [
+    { payment: "card", amount_iqd: 3000, sales: 1 },
+    { payment: "cash", amount_iqd: 19000, sales: 2 },
+  ]);
+  assert.deepEqual(data.pending_delete_requests, { sales: 1, amount_iqd: 3000 });
+
+  // Range covers both Baghdad days; owner session works too.
+  const range = await call(env, "GET", "summary?from=2026-12-30&to=2026-12-31", { cookie: owner.cookie });
+  assert.equal(range.status, 200);
+  assert.equal(range.data.from, "2026-12-30");
+  assert.equal(range.data.totals.amount_iqd, 26200);
+  assert.equal(range.data.totals.sales, 4);
+
+  // Unset token fails closed for token callers.
+  delete env.EVENTS_TOKEN;
+  const req2 = new Request("http://test/api/summary", { headers: { authorization: "Bearer test-events-token" } });
+  assert.equal((await onRequest({ request: req2, env })).status, 503);
+});
+
+test("muse sale recording: token records by fuel name, dedupes, cashier rejected", async () => {
+  const { env, sqlite } = makeEnv();
+  env.EVENTS_TOKEN = "test-events-token";
+  const owner = await login(env, "0001");
+  const cashier = await login(env, "0002");
+  await call(env, "POST", "reset", { body: { demo: false }, cookie: owner.cookie });
+
+  async function museSale(body, headers = { authorization: "Bearer test-events-token" }) {
+    const req = new Request("http://test/api/sales", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const res = await onRequest({ request: req, env });
+    return { status: res.status, data: await res.json().catch(() => ({})) };
+  }
+
+  // "50 litres Super cash" — Super is seeded at 1250 IQD/L.
+  const first = await museSale({ fuel: "super", litres: 50, payment: "cash", client_request_id: "muse-req-1" });
+  assert.equal(first.status, 201);
+  assert.equal(first.data.sale.fuel_name, "Super");
+  assert.equal(first.data.sale.amount_iqd, 62500);
+
+  // Retry with same client_request_id dedupes, no second sale/event.
+  const retry = await museSale({ fuel: "Super", litres: 50, payment: "cash", client_request_id: "muse-req-1" });
+  assert.equal(retry.status, 200);
+  assert.equal(retry.data.deduped, true);
+  assert.equal(retry.data.sale.id, first.data.sale.id);
+
+  // Amount-only computes litres; explicit timestamp honoured.
+  const byAmount = await museSale({ fuel: "Super", amountIqd: 12500, payment: "card", created_at: "2026-12-30T08:00:00.000Z" });
+  assert.equal(byAmount.status, 201);
+  assert.equal(byAmount.data.sale.litres, 10);
+  assert.equal(byAmount.data.sale.created_at, "2026-12-30T08:00:00.000Z");
+
+  // Validation and auth.
+  assert.equal((await museSale({ fuel: "Nope", litres: 5 })).status, 400);
+  assert.equal((await museSale({ fuel: "Super", litres: 0 })).status, 400);
+  assert.equal((await museSale({ fuel: "Super", litres: 5 }, { authorization: "Bearer wrong" })).status, 401);
+  assert.equal((await museSale({ fuel: "Super", litres: 5 }, { authorization: "Bearer wrong", cookie: cashier.cookie })).status, 401);
+
+  // Audit: sale_created by muse, exactly once per recorded sale.
+  const audit = sqlite.prepare("SELECT action, actor_role FROM sale_audit ORDER BY id").all();
+  assert.deepEqual(audit.map((a) => [a.action, a.actor_role]), [
+    ["sale_created", "muse"],
+    ["sale_created", "muse"],
+  ]);
+  // And it shows in the summary for its Baghdad day.
+  const req = new Request("http://test/api/summary?date=2026-12-30", {
+    headers: { authorization: "Bearer test-events-token" },
+  });
+  const summary = await (await onRequest({ request: req, env })).json();
+  assert.ok(summary.totals.sales >= 1);
 });

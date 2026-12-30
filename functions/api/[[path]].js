@@ -10,6 +10,10 @@
 //                                  today's sales, closed-shift history
 //   POST   /api/sales           { fuelId, litres } or { fuelId, amountIqd },
 //                                  payment: cash|card|credit
+//                               With Authorization: Bearer <EVENTS_TOKEN>:
+//                                  Muse recording — { fuel (name) or fuelId,
+//                                  litres and/or amountIqd, payment,
+//                                  created_at?, client_request_id? }
 //   DELETE /api/sales/:id       -> owner: void sale now; cashier: request
 //                                  owner approval (sale still counts)
 //   POST   /api/sales/:id/approve-delete  owner only
@@ -22,6 +26,10 @@
 //                                  deleted_by_owner). Auth: owner session OR
 //                                  Authorization: Bearer <EVENTS_TOKEN>
 //                                  secret. Fails closed if neither.
+//   GET    /api/summary?date=YYYY-MM-DD   (or ?from=&to= for a range)
+//                               -> litres + money per fuel, totals and
+//                                  payment breakdown for that station day
+//                                  (Asia/Baghdad). Same auth as /api/events.
 //   POST   /api/shift/close     { countedCash, denominations, expenses,
 //                                  reason, meters }
 //   GET    /api/export?from=YYYY-MM-DD&to=YYYY-MM-DD -> shifts + sales rows
@@ -53,6 +61,26 @@ function roundIqd(v) {
 }
 function roundLitres(v) {
   return Math.round((Number(v) || 0) * 100) / 100;
+}
+
+// Station day boundaries: Sulaymaniyah is Asia/Baghdad, UTC+3 year-round
+// (Iraq does not observe DST). Sales are stored as UTC ISO timestamps, so
+// a Baghdad calendar day D runs from (D-1)T21:00:00Z to DT21:00:00Z.
+const STATION_TIMEZONE = "Asia/Baghdad";
+const STATION_UTC_OFFSET_HOURS = 3;
+
+function stationToday() {
+  return new Date(Date.now() + STATION_UTC_OFFSET_HOURS * 3600_000).toISOString().slice(0, 10);
+}
+
+// "YYYY-MM-DD" -> UTC ISO instant of that Baghdad day's start, or null.
+function baghdadDayStartUtc(dateStr) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || "")) return null;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const ms = Date.UTC(y, m - 1, d) - STATION_UTC_OFFSET_HOURS * 3600_000;
+  const check = new Date(ms + STATION_UTC_OFFSET_HOURS * 3600_000);
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== m - 1 || check.getUTCDate() !== d) return null;
+  return new Date(ms).toISOString();
 }
 
 // ---- PIN auth -------------------------------------------------------------
@@ -248,6 +276,154 @@ export async function onRequest(context) {
       ).results;
       const latest = events.length ? events[events.length - 1].event_id : sinceId;
       return json({ events, latest_event_id: latest });
+    }
+
+    if (path === "summary" && method === "GET") {
+      const bearer = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+      const tokenOk = Boolean(env.EVENTS_TOKEN) && bearer === String(env.EVENTS_TOKEN);
+      const session = await sessionRole(request, env);
+      if (!tokenOk && session !== "owner") {
+        return json({ error: env.EVENTS_TOKEN ? "unauthorized" : "events_not_configured" }, env.EVENTS_TOKEN ? 401 : 503);
+      }
+      const fromParam = url.searchParams.get("from");
+      const toParam = url.searchParams.get("to");
+      const dateParam = url.searchParams.get("date");
+      let fromDate, toDate;
+      if (fromParam || toParam) {
+        fromDate = fromParam || toParam;
+        toDate = toParam || fromParam;
+      } else {
+        fromDate = toDate = dateParam || stationToday();
+      }
+      const startUtc = baghdadDayStartUtc(fromDate);
+      const endDayStartUtc = baghdadDayStartUtc(toDate);
+      if (!startUtc || !endDayStartUtc || fromDate > toDate) {
+        return json({ error: "invalid_date", detail: "Use date=YYYY-MM-DD or from=YYYY-MM-DD&to=YYYY-MM-DD" }, 400);
+      }
+      const endUtc = new Date(Date.parse(endDayStartUtc) + 24 * 3600_000).toISOString();
+      // Voided sales are excluded; delete-requested-but-not-approved sales
+      // still count, matching the till totals rule.
+      const where = "created_at >= ? AND created_at < ? AND voided_at IS NULL";
+      const fuels = (
+        await db
+          .prepare(
+            `SELECT fuel_name, COUNT(*) AS sales, COALESCE(SUM(litres),0) AS litres,
+                    COALESCE(SUM(amount_iqd),0) AS amount_iqd
+             FROM sales WHERE ${where} GROUP BY fuel_name ORDER BY amount_iqd DESC, fuel_name`
+          )
+          .bind(startUtc, endUtc)
+          .all()
+      ).results.map((r) => ({
+        fuel_name: r.fuel_name,
+        litres: roundLitres(r.litres),
+        amount_iqd: roundIqd(r.amount_iqd),
+        sales: r.sales,
+      }));
+      const payments = (
+        await db
+          .prepare(
+            `SELECT payment, COUNT(*) AS sales, COALESCE(SUM(amount_iqd),0) AS amount_iqd
+             FROM sales WHERE ${where} GROUP BY payment ORDER BY payment`
+          )
+          .bind(startUtc, endUtc)
+          .all()
+      ).results.map((r) => ({ payment: r.payment, amount_iqd: roundIqd(r.amount_iqd), sales: r.sales }));
+      const pending = await db
+        .prepare(
+          `SELECT COUNT(*) AS sales, COALESCE(SUM(amount_iqd),0) AS amount_iqd
+           FROM sales WHERE ${where} AND delete_requested_at IS NOT NULL`
+        )
+        .bind(startUtc, endUtc)
+        .first();
+      const totals = {
+        litres: roundLitres(fuels.reduce((s, f) => s + f.litres, 0)),
+        amount_iqd: fuels.reduce((s, f) => s + f.amount_iqd, 0),
+        sales: fuels.reduce((s, f) => s + f.sales, 0),
+      };
+      return json({
+        ...(fromDate === toDate ? { date: fromDate } : { from: fromDate, to: toDate }),
+        timezone: STATION_TIMEZONE,
+        fuels,
+        totals,
+        payments,
+        pending_delete_requests: { sales: pending.sales, amount_iqd: roundIqd(pending.amount_iqd) },
+      });
+    }
+
+    // Muse sale recording: Ahmed tells his Muse "50 litres Super cash"
+    // and it records the sale with the EVENTS_TOKEN bearer. Owner session
+    // also works; cashier sessions must use the till flow below, which
+    // this branch rejects so a cashier cookie can never act as Muse.
+    if (path === "sales" && method === "POST" && request.headers.get("authorization")) {
+      const bearer = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+      const tokenOk = Boolean(env.EVENTS_TOKEN) && bearer === String(env.EVENTS_TOKEN);
+      const session = await sessionRole(request, env);
+      if (!tokenOk && session !== "owner") {
+        return json({ error: env.EVENTS_TOKEN ? "unauthorized" : "events_not_configured" }, env.EVENTS_TOKEN ? 401 : 503);
+      }
+      await ensureSeeded(db);
+      const body = await request.json().catch(() => ({}));
+      const clientRequestId = body.client_request_id ? String(body.client_request_id).slice(0, 128) : null;
+      if (clientRequestId) {
+        const existing = await db
+          .prepare("SELECT * FROM sales WHERE client_request_id = ?")
+          .bind(clientRequestId)
+          .first();
+        if (existing) return json({ sale: existing, deduped: true }, 200);
+      }
+      let fuel = null;
+      if (body.fuelId !== undefined && body.fuelId !== null) {
+        fuel = await db.prepare("SELECT * FROM fuels WHERE id = ? AND active = 1").bind(Number(body.fuelId)).first();
+      } else if (body.fuel) {
+        fuel = await db
+          .prepare("SELECT * FROM fuels WHERE active = 1 AND lower(name) = lower(?)")
+          .bind(String(body.fuel).trim())
+          .first();
+      }
+      if (!fuel) return json({ error: "unknown_fuel" }, 400);
+      const payment = ["cash", "card", "credit"].includes(body.payment) ? body.payment : "cash";
+      let litres;
+      let amount;
+      if (body.amountIqd !== undefined && body.amountIqd !== null && body.amountIqd !== "") {
+        amount = roundIqd(body.amountIqd);
+        litres = fuel.price_per_litre > 0 ? roundLitres(amount / fuel.price_per_litre) : 0;
+        if (body.litres !== undefined && body.litres !== null && body.litres !== "") {
+          litres = roundLitres(body.litres);
+        }
+      } else {
+        litres = roundLitres(body.litres);
+        amount = roundIqd(litres * fuel.price_per_litre);
+      }
+      if (litres <= 0 || amount <= 0) return json({ error: "invalid_sale" }, 400);
+      let createdAt = nowIso();
+      if (body.created_at) {
+        const parsed = Date.parse(body.created_at);
+        if (Number.isNaN(parsed)) return json({ error: "invalid_timestamp" }, 400);
+        createdAt = new Date(parsed).toISOString();
+      }
+      const shift = await openShift(db);
+      let result;
+      try {
+        result = await db
+          .prepare(
+            "INSERT INTO sales (shift_id, fuel_id, fuel_name, price_per_litre, litres, amount_iqd, payment, created_at, client_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+          )
+          .bind(shift.id, fuel.id, fuel.name, fuel.price_per_litre, litres, amount, payment, createdAt, clientRequestId)
+          .run();
+      } catch (err) {
+        // Unique client_request_id raced a retry: return the first sale.
+        if (clientRequestId && String(err && err.message).includes("UNIQUE")) {
+          const existing = await db
+            .prepare("SELECT * FROM sales WHERE client_request_id = ?")
+            .bind(clientRequestId)
+            .first();
+          if (existing) return json({ sale: existing, deduped: true }, 200);
+        }
+        throw err;
+      }
+      const sale = await db.prepare("SELECT * FROM sales WHERE id = ?").bind(result.meta.last_row_id).first();
+      await audit(db, sale.id, "sale_created", "muse");
+      return json({ sale }, 201);
     }
 
     const role = await sessionRole(request, env);

@@ -35,7 +35,7 @@ const state = {
   lang: localStorage.getItem("ahmed-ulator-lang") || "en",
   data: null,
   selectedFuelId: null,
-  mode: "litres",
+  mode: "amount" // customers usually order by money amount (Ahmed, 2026-12-30),
   entry: "",
   payment: "cash",
   exportRange: "month",
