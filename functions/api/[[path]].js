@@ -15,6 +15,13 @@
 //   POST   /api/sales/:id/approve-delete  owner only
 //   POST   /api/sales/:id/reject-delete   owner only
 //   POST   /api/logout          -> clear session cookie (switch user)
+//   GET    /api/events?since_id=N&limit=50
+//                               -> recent events for Muse polling
+//                                  (sale_created, delete_requested,
+//                                  delete_approved, delete_rejected,
+//                                  deleted_by_owner). Auth: owner session OR
+//                                  Authorization: Bearer <EVENTS_TOKEN>
+//                                  secret. Fails closed if neither.
 //   POST   /api/shift/close     { countedCash, denominations, expenses,
 //                                  reason, meters }
 //   GET    /api/export?from=YYYY-MM-DD&to=YYYY-MM-DD -> shifts + sales rows
@@ -166,7 +173,32 @@ export async function onRequest(context) {
 
   try {
     if (path === "auth" && method === "GET") {
-      const role = await sessionRole(request, env);
+      if (path === "events" && method === "GET") {
+      const bearer = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+      const tokenOk = Boolean(env.EVENTS_TOKEN) && bearer === String(env.EVENTS_TOKEN);
+      const session = await sessionRole(request, env);
+      if (!tokenOk && session !== "owner") {
+        return json({ error: env.EVENTS_TOKEN ? "unauthorized" : "events_not_configured" }, env.EVENTS_TOKEN ? 401 : 503);
+      }
+      const sinceId = Math.max(0, Number(url.searchParams.get("since_id")) || 0);
+      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 50));
+      const events = (
+        await db
+          .prepare(
+            `SELECT a.id AS event_id, a.action AS type, a.actor_role, a.created_at,
+                    a.sale_id, s.fuel_name, s.litres, s.amount_iqd, s.payment,
+                    s.shift_id, s.delete_requested_at, s.voided_at
+             FROM sale_audit a LEFT JOIN sales s ON s.id = a.sale_id
+             WHERE a.id > ? ORDER BY a.id ASC LIMIT ?`
+          )
+          .bind(sinceId, limit)
+          .all()
+      ).results;
+      const latest = events.length ? events[events.length - 1].event_id : sinceId;
+      return json({ events, latest_event_id: latest });
+    }
+
+    const role = await sessionRole(request, env);
       return json({
         pinRequired: pinRequired(env),
         authed: Boolean(role),
@@ -191,6 +223,31 @@ export async function onRequest(context) {
       return json({ ok: true }, 200, {
         "set-cookie": "ahmed_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0",
       });
+    }
+
+    if (path === "events" && method === "GET") {
+      const bearer = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+      const tokenOk = Boolean(env.EVENTS_TOKEN) && bearer === String(env.EVENTS_TOKEN);
+      const session = await sessionRole(request, env);
+      if (!tokenOk && session !== "owner") {
+        return json({ error: env.EVENTS_TOKEN ? "unauthorized" : "events_not_configured" }, env.EVENTS_TOKEN ? 401 : 503);
+      }
+      const sinceId = Math.max(0, Number(url.searchParams.get("since_id")) || 0);
+      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 50));
+      const events = (
+        await db
+          .prepare(
+            `SELECT a.id AS event_id, a.action AS type, a.actor_role, a.created_at,
+                    a.sale_id, s.fuel_name, s.litres, s.amount_iqd, s.payment,
+                    s.shift_id, s.delete_requested_at, s.voided_at
+             FROM sale_audit a LEFT JOIN sales s ON s.id = a.sale_id
+             WHERE a.id > ? ORDER BY a.id ASC LIMIT ?`
+          )
+          .bind(sinceId, limit)
+          .all()
+      ).results;
+      const latest = events.length ? events[events.length - 1].event_id : sinceId;
+      return json({ events, latest_event_id: latest });
     }
 
     const role = await sessionRole(request, env);
@@ -262,6 +319,7 @@ export async function onRequest(context) {
         .bind(shift.id, fuel.id, fuel.name, fuel.price_per_litre, litres, amount, payment, nowIso())
         .run();
       const sale = await db.prepare("SELECT * FROM sales WHERE id = ?").bind(result.meta.last_row_id).first();
+      await audit(db, sale.id, "sale_created", role);
       return json({ sale }, 201);
     }
 

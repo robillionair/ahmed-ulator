@@ -212,3 +212,18 @@ For a local PIN, create `.dev.vars` (git-ignored) containing `OWNER_PIN=` and `C
 - Dates/times are stored in UTC and displayed in the device's timezone;
   "today" in the owner view and exports uses the UTC date, which can differ
   from the station's local date near midnight.
+
+## Events API (for Muse notifications)
+
+`GET /api/events?since_id=<last_seen_event_id>&limit=50` returns recent
+events in ascending id order: `sale_created`, `delete_requested`,
+`delete_approved`, `delete_rejected`, `deleted_by_owner`. Each event has
+`event_id`, `type`, `actor_role`, `created_at`, `sale_id`, and a sale
+snapshot (`fuel_name`, `litres`, `amount_iqd`, `payment`, `shift_id`).
+Poll with the last `latest_event_id` you saw as the next `since_id`.
+
+Auth: `Authorization: Bearer <EVENTS_TOKEN>` where `EVENTS_TOKEN` is a
+Cloudflare Pages secret (Settings → Variables and Secrets), or an owner
+session cookie. Cashier sessions are rejected. If `EVENTS_TOKEN` is not set
+and there is no owner session, the endpoint fails closed with
+`503 events_not_configured`. Never commit the token to this repo.

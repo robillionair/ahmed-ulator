@@ -93,6 +93,7 @@ test("cashier undo is a request: sale still counts until owner approves", async 
 
   const audit = sqlite.prepare("SELECT action, actor_role FROM sale_audit ORDER BY id").all();
   assert.deepEqual(audit.map((a) => [a.action, a.actor_role]), [
+    ["sale_created", "cashier"],
     ["delete_requested", "cashier"],
     ["delete_approved", "owner"],
   ]);
@@ -174,4 +175,43 @@ test("owner can add and remove fuels; history keeps its snapshot", async () => {
   assert.ok(!state.data.fuels.some((f) => f.name === "Kerosene"));
   assert.equal(state.data.shiftSales[0].fuel_name, "Kerosene"); // snapshot intact
   assert.equal(state.data.shiftSales[0].amount_iqd, 5000);
+});
+
+test("events endpoint: token or owner only, since_id polling", async () => {
+  const { env } = makeEnv();
+  env.EVENTS_TOKEN = "test-events-token";
+  const owner = await login(env, "0001");
+  const cashier = await login(env, "0002");
+  await call(env, "POST", "reset", { body: { demo: false }, cookie: owner.cookie });
+  const fuel = (await call(env, "GET", "state", { cookie: cashier.cookie })).data.fuels[0];
+  const sale = (await call(env, "POST", "sales", {
+    body: { fuelId: fuel.id, litres: 10, payment: "cash" }, cookie: cashier.cookie,
+  })).data.sale;
+  await call(env, "DELETE", `sales/${sale.id}`, { cookie: cashier.cookie });
+
+  // No auth and cashier session are both rejected.
+  assert.equal((await call(env, "GET", "events")).status, 401);
+  assert.equal((await call(env, "GET", "events", { cookie: cashier.cookie })).status, 401);
+
+  const req = new Request("http://test/api/events?since_id=0", {
+    headers: { authorization: "Bearer test-events-token" },
+  });
+  const res = await onRequest({ request: req, env });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.deepEqual(data.events.map((e) => e.type), ["sale_created", "delete_requested"]);
+  assert.equal(data.events[1].sale_id, sale.id);
+  assert.equal(data.latest_event_id, data.events[1].event_id);
+
+  const req2 = new Request(`http://test/api/events?since_id=${data.latest_event_id}`, {
+    headers: { authorization: "Bearer test-events-token" },
+  });
+  const data2 = await (await onRequest({ request: req2, env })).json();
+  assert.equal(data2.events.length, 0);
+
+  // Owner session also works; unset token fails closed for token callers.
+  assert.equal((await call(env, "GET", "events", { cookie: owner.cookie })).status, 200);
+  delete env.EVENTS_TOKEN;
+  const req3 = new Request("http://test/api/events", { headers: { authorization: "Bearer test-events-token" } });
+  assert.equal((await onRequest({ request: req3, env })).status, 503);
 });
