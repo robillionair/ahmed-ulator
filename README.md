@@ -265,3 +265,18 @@ retries with the same id return the original sale with
 `deduped: true` instead of double-recording. The sale is audit-logged
 as `sale_created` by actor `muse`, so it appears in the events feed and
 daily summary like any till sale.
+
+## Keyless Muse API (owner-accepted risk)
+
+For Ahmed's Muse, which cannot accept a secret token in chat, the same
+summary / sale-recording / events handlers are also exposed without any
+key: `GET /api/claude/summary?date=YYYY-MM-DD` (or `from`/`to`),
+`POST /api/claude/sales` (same body as Muse recording above, including
+`client_request_id` dedupe), and `GET /api/claude/events?since_id=N`.
+Robin-Kevin explicitly accepted the risk on 2026-12-30 after being
+warned: anyone who knows these URLs can read station totals/events and
+record sales. Nothing else is keyless — settings, reset, export, shift
+close, delete approval and login still require the owner/cashier PINs,
+and the token endpoints above are unchanged. Basic abuse guards apply
+(body ≤ 4 KB, litres ≤ 100,000, amount ≤ 100,000,000 IQD, `created_at`
+within the last 90 days).

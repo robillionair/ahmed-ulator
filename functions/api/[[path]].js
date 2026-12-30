@@ -36,6 +36,10 @@
 //   PUT    /api/settings        { stationName, stationLocation, fuels: [...] }
 //   POST   /api/reset           { demo: boolean } -> wipe sales/shifts,
 //                                  optionally reload labelled demo data
+//   Keyless Muse API (owner-accepted risk, 2026-12-30): same handlers as
+//   summary/sales-recording/events, no token — anyone with the URL can
+//   read totals/events and record sales. Nothing else is keyless.
+//   GET    /api/claude/summary  POST /api/claude/sales  GET /api/claude/events
 
 const DEFAULT_FUELS = [
   { name: "Regular", price_per_litre: 600 },
@@ -191,8 +195,16 @@ async function openShift(db) {
 export async function onRequest(context) {
   const { request, env } = context;
   const url = new URL(request.url);
-  const path = url.pathname.replace(/^\/api\/?/, "");
+  let path = url.pathname.replace(/^\/api\/?/, "");
   const method = request.method;
+  // Keyless Muse routes reuse the summary / sale-recording / events
+  // handlers below; every other route stays behind PIN/token auth.
+  const keylessClaude = path.startsWith("claude/");
+  if (keylessClaude) path = path.slice("claude/".length);
+  const keylessAllowed =
+    (path === "summary" && method === "GET") ||
+    (path === "sales" && method === "POST") ||
+    (path === "events" && method === "GET");
 
   if (!env.DB) {
     return json({ error: "D1 binding DB is not configured. See README setup steps." }, 500);
@@ -200,12 +212,13 @@ export async function onRequest(context) {
   const db = env.DB;
 
   try {
+    if (keylessClaude && !keylessAllowed) return json({ error: "not_found" }, 404);
     if (path === "auth" && method === "GET") {
       if (path === "events" && method === "GET") {
       const bearer = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
       const tokenOk = Boolean(env.EVENTS_TOKEN) && bearer === String(env.EVENTS_TOKEN);
       const session = await sessionRole(request, env);
-      if (!tokenOk && session !== "owner") {
+      if (!keylessClaude && !tokenOk && session !== "owner") {
         return json({ error: env.EVENTS_TOKEN ? "unauthorized" : "events_not_configured" }, env.EVENTS_TOKEN ? 401 : 503);
       }
       const sinceId = Math.max(0, Number(url.searchParams.get("since_id")) || 0);
@@ -257,7 +270,7 @@ export async function onRequest(context) {
       const bearer = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
       const tokenOk = Boolean(env.EVENTS_TOKEN) && bearer === String(env.EVENTS_TOKEN);
       const session = await sessionRole(request, env);
-      if (!tokenOk && session !== "owner") {
+      if (!keylessClaude && !tokenOk && session !== "owner") {
         return json({ error: env.EVENTS_TOKEN ? "unauthorized" : "events_not_configured" }, env.EVENTS_TOKEN ? 401 : 503);
       }
       const sinceId = Math.max(0, Number(url.searchParams.get("since_id")) || 0);
@@ -282,7 +295,7 @@ export async function onRequest(context) {
       const bearer = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
       const tokenOk = Boolean(env.EVENTS_TOKEN) && bearer === String(env.EVENTS_TOKEN);
       const session = await sessionRole(request, env);
-      if (!tokenOk && session !== "owner") {
+      if (!keylessClaude && !tokenOk && session !== "owner") {
         return json({ error: env.EVENTS_TOKEN ? "unauthorized" : "events_not_configured" }, env.EVENTS_TOKEN ? 401 : 503);
       }
       const fromParam = url.searchParams.get("from");
@@ -354,15 +367,22 @@ export async function onRequest(context) {
     // and it records the sale with the EVENTS_TOKEN bearer. Owner session
     // also works; cashier sessions must use the till flow below, which
     // this branch rejects so a cashier cookie can never act as Muse.
-    if (path === "sales" && method === "POST" && request.headers.get("authorization")) {
+    if (path === "sales" && method === "POST" && (keylessClaude || request.headers.get("authorization"))) {
       const bearer = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
       const tokenOk = Boolean(env.EVENTS_TOKEN) && bearer === String(env.EVENTS_TOKEN);
       const session = await sessionRole(request, env);
-      if (!tokenOk && session !== "owner") {
+      if (!keylessClaude && !tokenOk && session !== "owner") {
         return json({ error: env.EVENTS_TOKEN ? "unauthorized" : "events_not_configured" }, env.EVENTS_TOKEN ? 401 : 503);
       }
       await ensureSeeded(db);
-      const body = await request.json().catch(() => ({}));
+      let body;
+      if (keylessClaude) {
+        const text = await request.text();
+        if (text.length > 4096) return json({ error: "body_too_large" }, 413);
+        try { body = JSON.parse(text || "{}"); } catch { body = {}; }
+      } else {
+        body = await request.json().catch(() => ({}));
+      }
       const clientRequestId = body.client_request_id ? String(body.client_request_id).slice(0, 128) : null;
       if (clientRequestId) {
         const existing = await db
@@ -395,10 +415,16 @@ export async function onRequest(context) {
         amount = roundIqd(litres * fuel.price_per_litre);
       }
       if (litres <= 0 || amount <= 0) return json({ error: "invalid_sale" }, 400);
+      if (keylessClaude && (litres > 100000 || amount > 100000000)) {
+        return json({ error: "invalid_sale", detail: "litres <= 100000, amountIqd <= 100000000" }, 400);
+      }
       let createdAt = nowIso();
       if (body.created_at) {
         const parsed = Date.parse(body.created_at);
         if (Number.isNaN(parsed)) return json({ error: "invalid_timestamp" }, 400);
+        if (keylessClaude && (parsed < Date.now() - 90 * 24 * 3600_000 || parsed > Date.now() + 24 * 3600_000)) {
+          return json({ error: "invalid_timestamp", detail: "created_at must be within the last 90 days and not more than 1 day ahead" }, 400);
+        }
         createdAt = new Date(parsed).toISOString();
       }
       const shift = await openShift(db);

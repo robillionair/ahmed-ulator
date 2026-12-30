@@ -335,3 +335,59 @@ test("muse sale recording: token records by fuel name, dedupes, cashier rejected
   const summary = await (await onRequest({ request: req, env })).json();
   assert.ok(summary.totals.sales >= 1);
 });
+
+test("keyless Muse API: summary/sales/events open, everything else closed, abuse guards", async () => {
+  const { env, sqlite } = makeEnv();
+  env.EVENTS_TOKEN = "test-events-token";
+  const owner = await login(env, "0001");
+  await call(env, "POST", "reset", { body: { demo: false }, cookie: owner.cookie });
+
+  // Keyless sale recording by fuel name, deduped on retry.
+  const sale = await call(env, "POST", "claude/sales", {
+    body: { fuel: "Super", amountIqd: 10000, payment: "cash", client_request_id: "keyless-1" },
+  });
+  assert.equal(sale.status, 201);
+  assert.equal(sale.data.sale.fuel_name, "Super");
+  const retry = await call(env, "POST", "claude/sales", {
+    body: { fuel: "Super", amountIqd: 10000, payment: "cash", client_request_id: "keyless-1" },
+  });
+  assert.equal(retry.status, 200);
+  assert.equal(retry.data.deduped, true);
+  assert.equal(retry.data.sale.id, sale.data.sale.id);
+  const audit = sqlite.prepare("SELECT action, actor_role FROM sale_audit ORDER BY id").all();
+  assert.deepEqual(audit.map((a) => [a.action, a.actor_role]), [["sale_created", "muse"]]);
+
+  // Keyless summary + events.
+  const summary = await call(env, "GET", "claude/summary");
+  assert.equal(summary.status, 200);
+  assert.equal(summary.data.totals.amount_iqd, 10000);
+  assert.equal(summary.data.totals.sales, 1);
+  const events = await call(env, "GET", "claude/events?since_id=0");
+  assert.equal(events.status, 200);
+  assert.deepEqual(events.data.events.map((e) => e.type), ["sale_created"]);
+
+  // Nothing else is keyless.
+  assert.equal((await call(env, "PUT", "claude/settings", { body: { stationName: "X" } })).status, 404);
+  assert.equal((await call(env, "POST", "claude/reset", { body: { demo: false } })).status, 404);
+  assert.equal((await call(env, "GET", "claude/export")).status, 404);
+  assert.equal((await call(env, "POST", `claude/sales/${sale.data.sale.id}/approve-delete`, { body: {} })).status, 404);
+  assert.equal((await call(env, "POST", "claude/login", { body: { pin: "0001" } })).status, 404);
+  assert.equal((await call(env, "POST", "claude/shift/close", { body: {} })).status, 404);
+  // And the plain routes still require auth.
+  assert.equal((await call(env, "PUT", "settings", { body: { stationName: "X" } })).status, 401);
+  assert.equal((await call(env, "POST", "reset", { body: { demo: false } })).status, 401);
+
+  // Abuse guards.
+  assert.equal((await call(env, "POST", "claude/sales", { body: { fuel: "Super", litres: 100001 } })).status, 400);
+  assert.equal((await call(env, "POST", "claude/sales", { body: { fuel: "Super", amountIqd: 100000001 } })).status, 400);
+  assert.equal((await call(env, "POST", "claude/sales", { body: { fuel: "Nope", litres: 5 } })).status, 400);
+  assert.equal((await call(env, "POST", "claude/sales", { body: { fuel: "Super", litres: -5 } })).status, 400);
+  const old = new Date(Date.now() - 91 * 24 * 3600_000).toISOString();
+  assert.equal((await call(env, "POST", "claude/sales", { body: { fuel: "Super", litres: 5, created_at: old } })).status, 400);
+  const future = new Date(Date.now() + 2 * 24 * 3600_000).toISOString();
+  assert.equal((await call(env, "POST", "claude/sales", { body: { fuel: "Super", litres: 5, created_at: future } })).status, 400);
+  const big = await call(env, "POST", "claude/sales", {
+    body: { fuel: "Super", litres: 5, client_request_id: "x".repeat(5000) },
+  });
+  assert.equal(big.status, 413);
+});
